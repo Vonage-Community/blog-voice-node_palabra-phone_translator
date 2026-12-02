@@ -132,6 +132,7 @@ The terminal running `npm start` logs what Palabra heard and what it translated,
 | `Palabra error: VALIDATION_ERROR` when a call starts | Palabra doesn't accept one of your language codes with the Delta2 model. See the list in step 5 |
 | `Could not start translation: Unexpected server response: 401` | The Palabra API key is wrong, or isn't a Platform key |
 | `Could not start translation: Unexpected server response: 403` | Your Palabra account has reached its limit of concurrent sessions. Each call uses two, one per direction. End other calls or ask Palabra to raise the limit |
+| `Palabra warning: AUDIO_STREAM_TOO_FAST` once, at the start of a call | Expected. The app holds the caller's first second or two of audio while Palabra starts, then sends it all at once. Palabra processes it normally |
 | The call doesn't go through, or drops right after it connects | Vonage can't reach the app, usually because the tunnel isn't running. Start `vonage tunnel ngrok` from the project folder and call again |
 | The second phone goes to voicemail and the call ends | That's machine detection hanging up on voicemail. Answer the second phone before voicemail picks up |
 
