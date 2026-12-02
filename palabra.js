@@ -3,14 +3,11 @@ import WebSocket from 'ws';
 import { Chunker, PALABRA_CHUNK_BYTES, SAMPLE_RATE } from './audio.js';
 
 const STARTUP_TIMEOUT_MS = 15_000;
-// Palabra rejects input_audio_data payloads under 1 KB of base64, about 768 bytes of audio.
-const MIN_FLUSH_BYTES = 768;
 
 // One Palabra speech-to-speech stream, translating a single caller in one direction.
 export class PalabraStream {
-  constructor({ clientId, clientSecret, sourceLanguage, targetLanguage, onAudio, label }) {
-    this.clientId = clientId;
-    this.clientSecret = clientSecret;
+  constructor({ apiKey, sourceLanguage, targetLanguage, onAudio, label }) {
+    this.apiKey = apiKey;
     this.sourceLanguage = sourceLanguage;
     this.targetLanguage = targetLanguage;
     this.onAudio = onAudio;
@@ -18,6 +15,7 @@ export class PalabraStream {
     this.chunker = new Chunker(PALABRA_CHUNK_BYTES);
     this.delays = new Map(); // transcription ID -> timings, for the delay log
     this.ready = false;
+    this.pending = []; // audio that arrives before the task is running
   }
 
   // Resolves once Palabra confirms the translation task is running.
@@ -25,10 +23,8 @@ export class PalabraStream {
     // The random path segment lets Palabra spread connections across its servers.
     const url = `wss://streaming.palabra.ai/streaming-api/${randomUUID()}`
       + '/v1/speech-to-speech/stream';
-    // Credentials go in headers rather than the URL, so they never show up in logs.
-    this.ws = new WebSocket(url, {
-      headers: { ClientID: this.clientId, ClientSecret: this.clientSecret },
-    });
+    // The API key goes in a header rather than the URL, so it never shows up in logs.
+    this.ws = new WebSocket(url, { headers: { Authorization: `Bearer ${this.apiKey}` } });
 
     return new Promise((resolve, reject) => {
       const timer = setTimeout(
@@ -54,6 +50,9 @@ export class PalabraStream {
             if (data.command === 'set_task' && data.task_status === 'running' && !this.ready) {
               this.ready = true;
               clearTimeout(timer);
+              // Palabra handles a few seconds of backlog, so nothing said during startup is lost.
+              for (const chunk of this.pending) this.sendChunk(chunk);
+              this.pending = [];
               resolve();
             }
             break;
@@ -126,30 +125,27 @@ export class PalabraStream {
         },
         // Palabra's output is always 24 kHz mono, which matches the Vonage WebSocket.
         output_stream: { content_type: 'audio', target: { type: 'ws', format: 'pcm_s16le' } },
+        // Palabra's recommended Delta2 settings. Delta2 manages its own queue of translated
+        // speech, so the task leaves out queue levels and sends only the recommended tempo.
         pipeline: {
-          // Delta2 is Palabra's simultaneous model: it translates while the person is still
-          // talking instead of waiting for the end of each sentence. It accepts fewer source
-          // languages (no Hebrew, for example), and Palabra rejects the task if yours isn't one.
           transcription: { source_language: this.sourceLanguage },
           translations: [{
             target_language: this.targetLanguage,
+            // Delta2 translates while the person is still talking, instead of waiting for the
+            // end of each sentence. It accepts fewer languages, and Palabra rejects the task if
+            // yours isn't one.
             translation_model: 'delta2',
-            speech_generation: {},
+            speech_generation: { voice_cloning: false, voice_id: 'default_low' },
           }],
-          // By default Palabra keeps about 5 s of translated speech buffered, which smooths
-          // playback but adds delay. 2 s is the smallest buffer it allows. Auto tempo speeds the
-          // voice up a little when speech backs up, so the call catches up instead of drifting.
           translation_queue_configs: {
-            global: {
-              desired_queue_level_ms: 2_000,
-              max_queue_level_ms: 6_000,
-              auto_tempo: true,
-              min_tempo: 1.0,
-              max_tempo: 1.35,
-            },
+            global: { min_tempo: 0.9, base_tempo: 1.1, max_tempo: 1.3 },
           },
-          // Transcripts are only logged. They show what Palabra heard when a translation is off.
-          allowed_message_types: ['validated_transcription', 'translated_transcription'],
+          allowed_message_types: [
+            'translated_transcription',
+            'partial_transcription',
+            'partial_translated_transcription',
+            'validated_transcription',
+          ],
         },
       },
     };
@@ -157,22 +153,21 @@ export class PalabraStream {
 
   // Vonage sends audio in real time, so 320 ms chunks reach Palabra at the pace it expects.
   sendAudio(frame) {
-    if (!this.ready) return;
     for (const chunk of this.chunker.push(frame)) {
-      this.send({ message_type: 'input_audio_data', data: { data: chunk.toString('base64') } });
+      if (this.ready) this.sendChunk(chunk);
+      else this.pending.push(chunk);
     }
   }
 
-  // Asks Palabra to finish the phrase in progress. Palabra closes the connection when it's done.
+  sendChunk(chunk) {
+    this.send({ message_type: 'input_audio_data', data: { data: chunk.toString('base64') } });
+  }
+
+  // The call is over, so nobody will hear the rest of the translation. force: true stops
+  // Palabra right away instead of finishing the phrase, which would only add billed time.
   stop() {
-    if (this.ws?.readyState !== WebSocket.OPEN) return;
-    const rest = this.chunker.flush();
-    if (rest.length >= MIN_FLUSH_BYTES) {
-      this.send({ message_type: 'input_audio_data', data: { data: rest.toString('base64') } });
-    }
-    this.send({ message_type: 'end_task', data: { force: false } });
-    // Don't wait forever if Palabra never closes its side.
-    setTimeout(() => this.ws.terminate(), 5_000).unref();
+    this.send({ message_type: 'end_task', data: { force: true } });
+    this.ws?.close();
   }
 
   send(message) {

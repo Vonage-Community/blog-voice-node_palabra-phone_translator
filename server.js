@@ -6,7 +6,7 @@ import { Chunker, FRAME_BYTES, mixFrames, ringbackFrame } from './audio.js';
 import { PalabraStream } from './palabra.js';
 
 const required = ['VONAGE_APPLICATION_ID', 'VONAGE_PRIVATE_KEY_PATH', 'VONAGE_NUMBER',
-  'DESTINATION_NUMBER', 'PALABRA_CLIENT_ID', 'PALABRA_CLIENT_SECRET'];
+  'DESTINATION_NUMBER', 'PALABRA_API_KEY'];
 const missing = required.filter((name) => !process.env[name]);
 if (missing.length > 0) {
   console.error(`Missing environment variables: ${missing.join(', ')}. See .env.example.`);
@@ -15,8 +15,7 @@ if (missing.length > 0) {
 
 const {
   VONAGE_APPLICATION_ID, VONAGE_PRIVATE_KEY_PATH, VONAGE_NUMBER, DESTINATION_NUMBER,
-  PALABRA_CLIENT_ID, PALABRA_CLIENT_SECRET, CALLER_LANGUAGE = 'es', DESTINATION_LANGUAGE = 'en',
-  PORT = 3000,
+  PALABRA_API_KEY, CALLER_LANGUAGE = 'es', DESTINATION_LANGUAGE = 'en', PORT = 3000,
 } = process.env;
 const ORIGINAL_VOICE_GAIN = Number(process.env.ORIGINAL_VOICE_GAIN ?? 0);
 
@@ -29,6 +28,10 @@ const vonage = new Vonage({
   applicationId: VONAGE_APPLICATION_ID,
   privateKey: VONAGE_PRIVATE_KEY_PATH,
 });
+
+// Palabra disconnects a stream after 10 seconds without audio, so the destination's stream gets
+// silence until that phone answers.
+const SILENT_FRAME = Buffer.alloc(FRAME_BYTES);
 
 // Each call has two legs: the person who dialed in ("caller") and the person we dial
 // ("destination").
@@ -93,6 +96,10 @@ app.get('/webhooks/answer', async (req, res) => {
     connectToWebSocket(socketUrl(req, 'caller', callId)),
   ]);
 
+  // Palabra takes a couple of seconds to start a stream, so open the destination's stream now,
+  // while their phone rings, rather than after they answer.
+  openTranslation(call, call.destination);
+
   try {
     const { uuid } = await vonage.voice.createOutboundCall({
       to: [{ type: 'phone', number: DESTINATION_NUMBER }],
@@ -138,6 +145,7 @@ wss.on('connection', (socket, req) => {
   const otherLeg = role === 'caller' ? call.destination : call.caller;
   leg.socket = socket;
   console.log(`Call ${callId}: ${role} audio connected`);
+  if (role === 'caller') openTranslation(call, leg);
 
   socket.on('message', (data, isBinary) => {
     // The first message is a JSON text event; everything after it is audio.
@@ -146,9 +154,11 @@ wss.on('connection', (socket, req) => {
     for (const frame of leg.chunker.push(data)) {
       leg.palabra?.sendAudio(frame);
 
-      // Until the other phone answers, the caller hears a ringback tone instead of silence.
+      // Until the other phone answers, the caller hears a ringback tone instead of silence,
+      // and the destination's Palabra stream gets silence to keep it open.
       if (role === 'caller' && !otherLeg.socket) {
         socket.send(ringbackFrame(leg.ringbackFrameNumber++));
+        otherLeg.palabra?.sendAudio(SILENT_FRAME);
         continue;
       }
 
@@ -164,19 +174,21 @@ wss.on('connection', (socket, req) => {
   });
 
   socket.on('close', () => endCall(callId));
-
-  if (call.caller.socket && call.destination.socket) startTranslation(call);
 });
 
-// One Palabra stream per direction. Each listener only hears the other person's translation.
-async function startTranslation(call) {
-  const streamFor = (speaker, listener, label) => new PalabraStream({
-    clientId: PALABRA_CLIENT_ID,
-    clientSecret: PALABRA_CLIENT_SECRET,
+// One Palabra stream per direction: each speaker's stream plays to the other person, so each
+// listener only hears the other person's translation.
+function openTranslation(call, speaker) {
+  const listener = speaker === call.caller ? call.destination : call.caller;
+  const label = speaker === call.caller ? 'caller' : 'destination';
+  speaker.palabra = new PalabraStream({
+    apiKey: PALABRA_API_KEY,
     sourceLanguage: speaker.language,
     targetLanguage: listener.language,
     label,
     onAudio: (audio, transcriptionId) => {
+      // Anything the caller says while the other phone rings has nobody to hear it.
+      if (!listener.socket) return;
       // When a new sentence starts arriving, log how much earlier speech is still ahead of it.
       if (transcriptionId !== listener.lastTranscriptionId) {
         listener.lastTranscriptionId = transcriptionId;
@@ -189,16 +201,14 @@ async function startTranslation(call) {
     },
   });
 
-  call.caller.palabra = streamFor(call.caller, call.destination, 'caller');
-  call.destination.palabra = streamFor(call.destination, call.caller, 'destination');
-
-  try {
-    await Promise.all([call.caller.palabra.start(), call.destination.palabra.start()]);
-    console.log(`Translating ${CALLER_LANGUAGE} <-> ${DESTINATION_LANGUAGE} for call ${call.id}`);
-  } catch (error) {
-    console.error('Could not start translation:', error.message);
-    endCall(call.id);
-  }
+  speaker.palabra.start()
+    .then(() => console.log(`[${label}] Translating ${speaker.language} -> ${listener.language}`))
+    .catch((error) => {
+      // A call that ended during startup closes its streams, which isn't worth reporting.
+      if (call.ended) return;
+      console.error(`[${label}] Could not start translation: ${error.message}`);
+      endCall(call.id);
+    });
 }
 
 // Ending either leg ends the whole call, so nobody is left on a silent line.
