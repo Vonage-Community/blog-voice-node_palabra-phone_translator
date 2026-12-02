@@ -1,0 +1,14 @@
+README.md
+  h_d5be481ddf6211 135
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "72db3f10d55f4f1e82eea8a5c5dd8b6a2c2ac53b",
+  "prompts": {},
+  "humans": {
+    "h_d5be481ddf6211": {
+      "author": "Benjamin Aronov <benjamin@benyas.com>"
+    }
+  }
+}
