@@ -1,0 +1,20 @@
+.env.example
+  h_d5be481ddf6211 11-12,14
+README.md
+  h_d5be481ddf6211 14,23,80,86,133-134,144-145,152
+palabra.js
+  h_d5be481ddf6211 9-10,18,26-27,53-55,128-129,134-136,138,141,143-148,157-158,162-167,169-170
+server.js
+  h_d5be481ddf6211 9,18,32-35,99-102,148,157-158,161,179-185,190-191,204-211
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "851c61906811e32e2886be242612cda55e8d07bf",
+  "prompts": {},
+  "humans": {
+    "h_d5be481ddf6211": {
+      "author": "Benjamin Aronov <benjamin@benyas.com>"
+    }
+  }
+}
